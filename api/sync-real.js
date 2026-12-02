@@ -1,5 +1,40 @@
 import supabase from './db-client.js';
-
+// sync-real.js — sincronizzazione da open data CSV
+// Diagnostica distinta per lettura e inserimento.
+function databaseError(res, phase, cause) {
+  const message = safeMessage(cause);
+  const code = safeCode(cause?.code);
+  return res.status(503).json({
+    phase,
+    message,
+    code,
+    error: message, // Compatibilità con il client esistente
+  });
+}
+const PHASE = {
+  READ_LEAGUES: 'leagues.select',
+  INSERT_LEAGUE: 'leagues.insert',
+};
+// Non serializzare l'errore completo, gli header o la configurazione.
+function safeMessage(cause) {
+  let text = String(cause?.message || 'Nessun dettaglio restituito dal database.');
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value && value.length >= 8 && /key|token|password|secret|database_url/i.test(name)) {
+      text = text.split(value).join('[omesso]');
+    }
+  }
+  return text
+    .replace(/(?:postgres(?:ql)?|https?):\/\/[^\s]+/gi, '[URL omesso]')
+    .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+/gi, '[autorizzazione omessa]')
+    .replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+/g, '[token omesso]')
+    .replace(/\bsb_(?:secret|publishable)_[\w-]+/g, '[chiave omessa]')
+    .replace(/(api[_-]?key|password|access_token|refresh_token|secret|authorization)["']?\s*[:=]\s*["']?[^\s,;"']+/gi, '$1: [omesso]')
+    .slice(0, 1500);
+}
+function safeCode(code) {
+  if (code === null || code === undefined || code === '') return null;
+  return safeMessage({ message: String(code) }).slice(0, 128);
+}
 // Fonte dati REALI senza chiave: gli open data CSV di football-data.co.uk
 // (risultati ufficiali con parziale del 1° tempo: colonne HTHG/HTAG).
 // Una sola richiesta HTTP per campionato+stagione, poi tutto in cache Supabase.
@@ -15,7 +50,6 @@ const ALIASES = {
   'Betis': 'Real Betis', 'Sociedad': 'Real Sociedad', 'Celta': 'Celta Vigo', 'Athletic Club': 'Athletic Club',
   'PSV Eindhoven': 'PSV Eindhoven',
 };
-
 function parseCsv(text) {
   const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
   if (!lines.length) return [];
@@ -45,32 +79,32 @@ function toIso(dateStr, timeStr) {
   return new Date(Date.UTC(year, Number(m[2]) - 1, Number(m[1]), Number(hh), Number(mm))).toISOString();
 }
 const seasonCode = (y) => String(y).slice(2) + String(y + 1).slice(2); // 2024 -> "2425"
-
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') return res.status(204).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'Metodo non consentito' });
+  let phase = null;
   try {
     const { api_league_id, season = 2024 } = req.body || {};
     const leagueApiId = Number(api_league_id); const seasonNum = Number(season);
     const div = DIV_BY_API_LEAGUE[leagueApiId];
     if (!div) return res.status(400).json({ code: 'LEAGUE_NOT_SUPPORTED', error: 'Campionato non coperto dagli open data CSV.', detail: 'Per questo campionato usa la sincronizzazione API-Football con la tua chiave (vedi Guida API).' });
-
     const LEAGUE_META = { 135: ['Serie A', 'Italia'], 39: ['Premier League', 'Inghilterra'], 140: ['La Liga', 'Spagna'], 78: ['Bundesliga', 'Germania'], 61: ['Ligue 1', 'Francia'], 88: ['Eredivisie', 'Paesi Bassi'] };
-    const dbNotReady = (cause) => res.status(503).json({ code: 'DB_NOT_READY', error: 'Database non inizializzato: mancano le tabelle dell’app nel database collegato.', detail: 'Crea le tabelle con lo SQL nella Guida API (sezione «Database: crea le tabelle», SQL Editor di Supabase), poi riprova: questo pulsante riempirà da solo campionati, squadre, partite e statistiche. Dettaglio tecnico: ' + (cause?.message || cause || 'tabella assente'), guide: '/guida#database' });
+    phase = PHASE.READ_LEAGUES;
     const leagueSel = await supabase.from('leagues').select('*').eq('api_league_id', leagueApiId).eq('season', seasonNum).maybeSingle();
-    if (leagueSel.error) return dbNotReady(leagueSel.error);
+    if (leagueSel.error) return databaseError(res, phase, leagueSel.error);
     let leagueRow = leagueSel.data;
     if (!leagueRow) {
       // Tabella presente ma vuota (es. appena creata con schema.sql): crea la riga campionato da solo.
       const [lname, lcountry] = LEAGUE_META[leagueApiId] || ['Campionato ' + leagueApiId, ''];
+      phase = PHASE.INSERT_LEAGUE;
       const ins = await supabase.from('leagues').insert({ api_league_id: leagueApiId, name: lname, country: lcountry, season: seasonNum, is_demo: false }).select().single();
-      if (ins.error || !ins.data) return dbNotReady(ins.error);
+      if (ins.error || !ins.data) return databaseError(res, phase, ins.error || { code: 'NO_ROW_RETURNED', message: 'Inserimento senza una riga restituita.' });
       leagueRow = ins.data;
     }
-
+    phase = null;
     const url = `https://football-data.co.uk/mmz4281/${seasonCode(seasonNum)}/${div}.csv`;
     const csvRes = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; PrimoTempoStats/1.0)' } });
     if (!csvRes.ok) {
@@ -81,7 +115,6 @@ export default async function handler(req, res) {
     const matches = parseCsv(await csvRes.text());
     const played = matches.filter(m => m.ftH !== null && m.ftA !== null);
     if (!played.length) return res.status(200).json({ cached: false, fixtures: 0, message: 'Il file scaricato non contiene partite concluse: dato non disponibile per questa stagione.', sourceUrl: url });
-
     // Squadre: riusa quelle esistenti (per nome/alias), crea le mancanti
     const { data: existingTeams } = await supabase.from('teams').select('*').eq('league_id', leagueRow.id);
     const byName = new Map((existingTeams || []).map(t => [t.name.toLowerCase(), t]));
@@ -95,7 +128,6 @@ export default async function handler(req, res) {
       if (error) throw error;
       teamMap.set(name, nw); return nw;
     };
-
     const agg = new Map();
     const blank = () => ({ played: 0, gf: 0, ga: 0, over05: 0, over15: 0, btts: 0, scored: 0, conceded: 0, cs: 0, fts: 0, w: 0, d: 0, l: 0 });
     const bump = (tid, scope, gf, ga) => {
@@ -117,7 +149,6 @@ export default async function handler(req, res) {
       const push5 = (tid, txt) => { if (!last5.has(tid)) last5.set(tid, []); const a = last5.get(tid); a.push(txt); if (a.length > 5) a.shift(); };
       push5(home.id, `${m.htH}-${m.htA}`); push5(away.id, `${m.htA}-${m.htH}`);
     }
-
     // Sostituzione pulita: via le vecchie partite concluse e statistiche di questa lega/stagione
     // (le partite future "NS" restano, con la loro etichetta di fonte).
     await supabase.from('fixtures').delete().eq('league_id', leagueRow.id).eq('status', 'FT');
@@ -130,12 +161,11 @@ export default async function handler(req, res) {
     const statRows = [...agg.values()].map(s => ({ team_id: s.team_id, league_id: leagueRow.id, season: seasonNum, scope: s.scope, played: s.played, ht_goals_for: s.gf, ht_goals_against: s.ga, ht_over05: s.over05, ht_over15: s.over15, ht_btts: s.btts, ht_scored: s.scored, ht_conceded: s.conceded, ht_clean_sheet: s.cs, ht_failed_score: s.fts, ht_wins: s.w, ht_draws: s.d, ht_losses: s.l, avg_ht_total: s.played ? Math.round(((s.gf + s.ga) / s.played) * 100) / 100 : 0, pct_over05: s.played ? Math.round((s.over05 / s.played) * 1000) / 10 : 0, pct_scored: s.played ? Math.round((s.scored / s.played) * 1000) / 10 : 0, last5_ht: s.scope === 'all' ? (last5.get(s.team_id) || []).join(',') : '', source: 'dati-reali-csv', updated_at: now }));
     if (statRows.length) { const { error } = await supabase.from('team_ht_stats').insert(statRows); if (error) throw error; }
     await supabase.from('leagues').update({ is_demo: false }).eq('id', leagueRow.id);
-
     const message = `Dati REALI sincronizzati da open data: ${fxRows.length} partite concluse di ${leagueRow.name} ${seasonNum}-${String(seasonNum + 1).slice(2)}, ${statRows.length} righe di statistiche 1°T ricalcolate dai parziali ufficiali.${skippedNoHt ? ' ' + skippedNoHt + ' partite senza parziale 1°T escluse dai conteggi HT (non stimate).' : ''}`;
     await supabase.from('sync_jobs').insert({ api_league_id: leagueApiId, season: seasonNum, status: 'success_open_data', requests_used: 0, message, created_at: now });
     return res.status(200).json({ cached: false, fixtures: fxRows.length, statsRows: statRows.length, skippedNoHt, message, sourceUrl: url });
   } catch (err) {
-    console.error('sync-real error', err);
-    return res.status(500).json({ error: err.message });
+    if (phase) return databaseError(res, phase, err);
+    return res.status(500).json({ error: safeMessage(err) });
   }
 }
